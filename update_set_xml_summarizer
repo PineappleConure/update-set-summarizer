@@ -1,0 +1,488 @@
+"""
+Author: Linna.Wang
+
+Purpose:
+- Read ServiceNow Update Set XML
+- Discover what areas it touched (tables, fields, UI Actions, UI Policies, Scripts, form sections, etc.)
+- Produce an Excel with:
+  - A Summary tab
+  - Separate tabs per change type 
+"""
+
+import os
+import re
+import glob
+import hashlib
+import datetime
+import xml.etree.ElementTree as ET
+from collections import Counter
+
+try:
+    import readline
+except ModuleNotFoundError:
+    readline = None
+
+from openpyxl import Workbook
+from openpyxl.utils import get_column_letter
+from openpyxl.styles import Font, PatternFill, Alignment
+
+
+TYPE_TABS = [
+    "Summary",
+    "Tables",
+    "Fields",
+    "Form Sections",
+    "Choices",
+    "UI Policies",
+    "Scripts",
+    "UI Actions",
+    "ACLs",
+    "Roles",
+    "Others",
+]
+
+PREFIX_TO_TYPE = [
+    (("sys_db_object_", "sys_db_object"), "Tables"),
+    (("sys_dictionary_", "sys_dictionary"), "Fields"),
+    (("sys_ui_section_", "sys_ui_section", "sys_ui_form_", "sys_ui_form"), "Form Sections"),
+    (("sys_choice_", "sys_choice"), "Choices"),
+
+    (("sys_ui_policy_", "sys_ui_policy_action_", "sys_ui_policy_action_set_"), "UI Policies"),
+
+    ((
+        "sys_script_",
+        "sys_script_include_",
+        "sys_script_client_",
+        "sys_ui_script_",
+        "sys_ui_page_",
+        "sys_processor_",
+        "sys_script_email_",
+        "sysauto_script_",
+        "sysevent_script_action_",
+        "sp_widget_",
+        "sp_ng_template_",
+    ), "Scripts"),
+    (("sys_ui_action_", "sys_ui_action"), "UI Actions"),
+    (("sys_security_acl_", "sys_security_acl"), "ACLs"),
+    (("sys_user_role_", "sys_user_role"), "Roles"),
+]
+
+
+def classify_record(update_name: str) -> str:
+    name = (update_name or "").strip()
+    for prefixes, t in PREFIX_TO_TYPE:
+        if any(name.startswith(p) for p in prefixes):
+            return t
+    return "Others"
+
+
+def _text(node, tag_name: str) -> str:
+    child = node.find(tag_name)
+    return (child.text or "").strip() if child is not None else ""
+
+
+def _hash_short(s: str) -> str:
+    return hashlib.sha1((s or "").encode("utf-8", errors="ignore")).hexdigest()[:10]
+
+
+def _extract_table_name_from_payload(payload: str) -> str:
+    if not payload:
+        return ""
+
+    m = re.search(r"<name>([^<]+)</name>", payload)
+    if m:
+        return m.group(1).strip()
+
+    m = re.search(r"<collection>([^<]+)</collection>", payload)
+    if m:
+        return m.group(1).strip()
+
+    m = re.search(r"<table>([^<]+)</table>", payload)
+    if m:
+        return m.group(1).strip()
+
+    return ""
+
+
+def _extract_field_info_from_payload(payload: str):
+    if not payload:
+        return "", ""
+
+    table = ""
+    field = ""
+
+    m = re.search(r"<name>([^<]+)</name>", payload)
+    if m:
+        table = m.group(1).strip()
+
+    m = re.search(r"<element>([^<]+)</element>", payload)
+    if m:
+        field = m.group(1).strip()
+    else:
+        m = re.search(r"<column_name>([^<]+)</column_name>", payload)
+        if m:
+            field = m.group(1).strip()
+
+    return table, field
+
+
+def _extract_view_from_payload(payload: str) -> str:
+    if not payload:
+        return ""
+
+    m = re.search(r"<sys_ui_section\b[^>]*\bview=\"([^\"]+)\"", payload)
+    if m:
+        return m.group(1).strip()
+
+    m = re.search(r"<view\b[^>]*\bname=\"([^\"]+)\"", payload)
+    if m:
+        return m.group(1).strip()
+
+    m = re.search(r"<view>([^<]+)</view>", payload)
+    if m:
+        return m.group(1).strip()
+
+    m = re.search(r"<sys_ui_view[^>]*>.*?<name>([^<]+)</name>.*?</sys_ui_view>", payload, flags=re.DOTALL)
+    if m:
+        return m.group(1).strip()
+
+    return ""
+
+
+def _extract_choice_field_from_payload(payload: str):
+    if not payload:
+        return "", ""
+
+    table = ""
+    field = ""
+
+    m = re.search(r"<name>([^<]+)</name>", payload)
+    if m:
+        table = m.group(1).strip()
+
+    m = re.search(r"<element>([^<]+)</element>", payload)
+    if m:
+        field = m.group(1).strip()
+
+    return table, field
+
+
+def _extract_ui_policy_condition_from_payload(payload: str) -> str:
+    if not payload:
+        return ""
+
+    m = re.search(r"<conditions\b[^>]*>(.*?)</conditions>", payload, flags=re.DOTALL)
+    if m:
+        inner = m.group(1).strip()
+        encoded = inner.split("<item", 1)[0].strip()
+        return re.sub(r"\s+", " ", encoded)
+
+    m = re.search(r"&lt;conditions\b[^&]*&gt;(.*?)&lt;/conditions&gt;", payload, flags=re.DOTALL)
+    if m:
+        inner = m.group(1).strip()
+        encoded = inner.split("&lt;item", 1)[0].strip()
+        return re.sub(r"\s+", " ", encoded)
+
+    m = re.search(r"<condition\b[^>]*>(.*?)</condition>", payload, flags=re.DOTALL)
+    if m:
+        return re.sub(r"\s+", " ", m.group(1).strip())
+
+    m = re.search(r"&lt;condition\b[^&]*&gt;(.*?)&lt;/condition&gt;", payload, flags=re.DOTALL)
+    if m:
+        return re.sub(r"\s+", " ", m.group(1).strip())
+
+    return ""
+
+
+def _extract_ui_policy_ref_sys_id_from_payload(payload: str) -> str:
+    if not payload:
+        return ""
+
+    m = re.search(r"<ui_policy\b[^>]*>([^<]+)</ui_policy>", payload)
+    if m:
+        return m.group(1).strip()
+
+    m = re.search(r"&lt;ui_policy\b[^&]*&gt;([^&]+)&lt;/ui_policy&gt;", payload)
+    if m:
+        return m.group(1).strip()
+
+    return ""
+
+
+def _extract_ui_policy_table_from_payload(payload: str) -> str:
+    if not payload:
+        return ""
+    m = re.search(r"<table>([^<]+)</table>", payload)
+    if m:
+        return m.group(1).strip()
+    m = re.search(r"&lt;table&gt;([^&]+)&lt;/table&gt;", payload)
+    if m:
+        return m.group(1).strip()
+    return ""
+
+
+def _extract_ui_policy_action_field_from_payload(payload: str) -> str:
+    if not payload:
+        return ""
+    m = re.search(r"<field>([^<]+)</field>", payload)
+    if m:
+        return m.group(1).strip()
+    m = re.search(r"&lt;field&gt;([^&]+)&lt;/field&gt;", payload)
+    if m:
+        return m.group(1).strip()
+    return ""
+
+
+def parse_update_set_file(xml_path: str):
+    root = ET.parse(xml_path).getroot()
+    records = root.findall(".//sys_update_xml")
+
+    changes = []
+    for rec in records:
+        update_name = _text(rec, "name")
+        target_name = _text(rec, "target_name")
+        action = _text(rec, "action")
+        sys_id = _text(rec, "sys_id") or _hash_short(update_name + "|" + target_name + "|" + action)
+        payload = _text(rec, "payload")
+
+        change_type = classify_record(update_name)
+
+        table_name = ""
+        field_name = ""
+        detail = ""
+        view_name = ""
+        choice_field = ""
+        ui_policy_condition = ""
+        ui_policy_ref = ""
+
+        if change_type == "Tables":
+            table_name = _extract_table_name_from_payload(payload) or target_name
+            detail = "Table definition/update"
+        elif change_type == "Fields":
+            table_name, field_name = _extract_field_info_from_payload(payload)
+            detail = "Dictionary/field change"
+        elif change_type == "Form Sections":
+            table_name = _extract_table_name_from_payload(payload)
+            view_name = _extract_view_from_payload(payload)
+            detail = "Form/section layout change"
+        elif change_type == "Choices":
+            table_name, field_name = _extract_choice_field_from_payload(payload)
+            choice_field = field_name
+            detail = "Choice list change"
+        elif change_type == "UI Policies":
+
+            table_name = _extract_ui_policy_table_from_payload(payload) or _extract_table_name_from_payload(payload)
+            ui_policy_condition = _extract_ui_policy_condition_from_payload(payload)
+            ui_policy_ref = _extract_ui_policy_ref_sys_id_from_payload(payload)
+            if not field_name:
+                field_name = _extract_ui_policy_action_field_from_payload(payload)
+            detail = "UI Policy change"
+        elif change_type == "Scripts":
+            table_name = _extract_table_name_from_payload(payload)
+            detail = "Script/UI artifact change"
+        elif change_type == "UI Actions":
+            table_name = _extract_table_name_from_payload(payload)
+            detail = "UI Action change"
+        elif change_type == "ACLs":
+            table_name = _extract_table_name_from_payload(payload)
+            detail = "ACL change"
+        elif change_type == "Roles":
+            detail = "Role change"
+        else:
+            table_name = _extract_table_name_from_payload(payload)
+            detail = "Unclassified update"
+
+        changes.append({
+            "change_type": change_type,
+            "source_file": os.path.basename(xml_path),
+            "sys_id": sys_id,
+            "action": action,
+            "name": update_name,
+            "target_name": target_name,
+            "table": table_name,
+            "field": field_name,
+            "detail": detail,
+            "view": view_name,
+            "choice_field": choice_field,
+            "ui_policy_condition": ui_policy_condition,
+            "ui_policy_ref": ui_policy_ref,
+        })
+
+    policy_conditions_by_sysid = {}
+    for c in changes:
+        if c.get("change_type") == "UI Policies" and c.get("ui_policy_condition"):
+            policy_conditions_by_sysid[c.get("sys_id", "")] = c.get("ui_policy_condition", "")
+
+    for c in changes:
+        if c.get("change_type") == "UI Policies":
+            if not c.get("ui_policy_condition") and c.get("ui_policy_ref"):
+                c["ui_policy_condition"] = policy_conditions_by_sysid.get(c["ui_policy_ref"], "")
+
+    return changes
+
+
+# Excel output
+COLUMNS = [
+    "table",
+    "field",
+    "target_name",
+    "action",
+    "detail",
+    "name",
+    "sys_id",
+]
+
+FORM_SECTION_COLUMNS = [
+    "table",
+    "field",
+    "view",
+    "target_name",
+    "action",
+    "detail",
+    "name",
+    "sys_id",
+]
+
+CHOICE_COLUMNS = [
+    "table",
+    "choice_field",
+    "target_name",
+    "action",
+    "detail",
+    "name",
+    "sys_id",
+]
+
+UI_POLICY_COLUMNS = [
+    "table",
+    "field",
+    "conditions",
+    "target_name",
+    "action",
+    "detail",
+    "name",
+    "sys_id",
+]
+
+
+def autosize_columns(ws):
+    for col_idx, col_name in enumerate(ws[1], start=1):
+        max_len = len(str(col_name.value or ""))
+        for r in ws.iter_rows(min_row=2, min_col=col_idx, max_col=col_idx):
+            v = r[0].value
+            if v is None:
+                continue
+            max_len = max(max_len, len(str(v)))
+        ws.column_dimensions[get_column_letter(col_idx)].width = min(max_len + 2, 80)
+
+
+def _style_header(ws):
+    fill = PatternFill("solid", fgColor="D9E1F2")
+    font = Font(bold=True)
+    align = Alignment(vertical="center", wrap_text=True)
+    for cell in ws[1]:
+        cell.fill = fill
+        cell.font = font
+        cell.alignment = align
+    ws.freeze_panes = "A2"
+
+
+def write_excel(changes, out_path: str):
+    wb = Workbook()
+
+    ws_summary = wb.active
+    ws_summary.title = "Summary"
+
+    sheets = {"Summary": ws_summary}
+    for name in TYPE_TABS:
+        if name == "Summary":
+            continue
+        sheets[name] = wb.create_sheet(title=name)
+
+    counts = Counter([c["change_type"] for c in changes])
+    ws_summary.append(["Type", "Count"])
+    for t in [t for t in TYPE_TABS if t != "Summary"]:
+        ws_summary.append([t, counts.get(t, 0)])
+    ws_summary.append([])
+    ws_summary.append(["Total", len(changes)])
+    _style_header(ws_summary)
+    autosize_columns(ws_summary)
+
+    for tab_name, ws in sheets.items():
+        if tab_name == "Summary":
+            continue
+        if tab_name == "Form Sections":
+            ws.append(FORM_SECTION_COLUMNS)
+        elif tab_name == "Choices":
+            ws.append(CHOICE_COLUMNS)
+        elif tab_name == "UI Policies":
+            ws.append(UI_POLICY_COLUMNS)
+        else:
+            ws.append(COLUMNS)
+        _style_header(ws)
+
+    for c in changes:
+        tab = c.get("change_type") or "Others"
+        ws = sheets.get(tab, sheets["Others"])
+
+        if tab == "Form Sections":
+            ws.append([c.get(k, "") for k in FORM_SECTION_COLUMNS])
+        elif tab == "Choices":
+            ws.append([c.get(k, "") for k in CHOICE_COLUMNS])
+        elif tab == "UI Policies":
+            row = []
+            for k in UI_POLICY_COLUMNS:
+                if k == "conditions":
+                    row.append(c.get("ui_policy_condition", ""))
+                else:
+                    row.append(c.get(k, ""))
+            ws.append(row)
+        else:
+            ws.append([c.get(k, "") for k in COLUMNS])
+
+    for tab_name, ws in sheets.items():
+        if tab_name != "Summary":
+            autosize_columns(ws)
+
+    wb.save(out_path)
+
+
+def collect_paths_from_terminal() -> list:
+    raw = input("Enter update set XML file path: ").strip()
+    parts = [p.strip().strip('"') for p in raw.split(",") if p.strip()]
+
+    paths = []
+    for p in parts:
+        if os.path.isdir(p):
+            paths.extend(glob.glob(os.path.join(p, "*.xml")))
+        else:
+            paths.extend(glob.glob(p))
+
+    seen = set()
+    uniq = []
+    for p in paths:
+        ap = os.path.abspath(p)
+        if ap not in seen:
+            seen.add(ap)
+            uniq.append(ap)
+    return uniq
+
+
+def main():
+    xml_paths = collect_paths_from_terminal()
+
+    all_changes = []
+    for xp in xml_paths:
+        all_changes.extend(parse_update_set_file(xp))
+
+    ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+    out_name = f"update_set_discovery_{ts}.xlsx"
+    out_path = os.path.abspath(out_name)
+
+    write_excel(all_changes, out_path)
+    print(f"Done. Wrote: {out_path}")
+    print(f"Records found: {len(all_changes)}")
+
+
+if __name__ == "__main__":
+    main()
